@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -108,14 +109,15 @@ func parseCommand(raw []byte, receiptKey []byte) (Command, string, error) {
 		return c, "", ErrInvalid
 	}
 	var shape struct {
-		Edits []map[string]json.RawMessage `json:"edits"`
+		Edits []editFields `json:"edits"`
 	}
+	shape.Edits = make([]editFields, 0, len(c.Edits))
 	if err := json.Unmarshal(raw, &shape); err != nil {
 		return c, "", ErrInvalid
 	}
 	for i, e := range c.Edits {
-		if err := checkEdit(e, shape.Edits[i]); err != nil {
-			return c, "", err
+		if !validEdit(e, shape.Edits[i]) {
+			return c, "", ErrInvalid
 		}
 	}
 	canonical, err := json.Marshal(c)
@@ -134,43 +136,41 @@ func parseCommand(raw []byte, receiptKey []byte) (Command, string, error) {
 	}
 	return c, hex.EncodeToString(h.Sum(nil)), nil
 }
-func checkEdit(e Edit, fields map[string]json.RawMessage) error {
-	allowed := map[string]string{"grant_read": " principal kind ", "revoke_read": " principal kind ", "create": " kind id ", "field": " id key value ", "slot": " id key value ", "unset_field": " id key ", "unset_slot": " id key ", "append": " id value ", "link": " parent child ", "unlink": " parent child ", "delete": " id "}
-	a, ok := allowed[e.Op]
-	if !ok {
-		return ErrInvalid
-	}
-	for k := range fields {
-		if k != "op" && !strings.Contains(a, " "+k+" ") {
-			return ErrInvalid
+
+// Decode already read the values. Keep only exact field names in the second
+// pass: struct decoding folds case and can't distinguish absent from null.
+type editFields map[string]editField
+type editField struct{}
+
+func (*editField) UnmarshalJSON([]byte) error { return nil }
+
+func (fields editFields) only(names ...string) bool {
+	for name := range fields {
+		if name != "op" && !slices.Contains(names, name) {
+			return false
 		}
 	}
+	return true
+}
+
+func validEdit(e Edit, fields editFields) bool {
 	switch e.Op {
 	case "grant_read", "revoke_read":
-		if !token(e.Principal) || !token(e.Kind) {
-			return ErrInvalid
-		}
+		return fields.only("principal", "kind") && token(e.Principal) && token(e.Kind)
 	case "create":
-		if !token(e.Kind) {
-			return ErrInvalid
-		}
-		if _, ok := fields["id"]; ok && !semanticID(e.ID) {
-			return ErrInvalid
-		}
+		_, hasID := fields["id"]
+		return fields.only("kind", "id") && token(e.Kind) && (!hasID || semanticID(e.ID))
 	case "link", "unlink":
-		if !token(e.Parent) || !token(e.Child) {
-			return ErrInvalid
-		}
+		return fields.only("parent", "child") && token(e.Parent) && token(e.Child)
+	case "field", "slot":
+		return fields.only("id", "key", "value") && token(e.ID) && token(e.Key) && len(e.Value) != 0
+	case "unset_field", "unset_slot":
+		return fields.only("id", "key") && token(e.ID) && token(e.Key)
+	case "append":
+		return fields.only("id", "value") && token(e.ID) && len(e.Value) != 0
+	case "delete":
+		return fields.only("id") && token(e.ID)
 	default:
-		if !token(e.ID) {
-			return ErrInvalid
-		}
+		return false
 	}
-	if strings.Contains(a, " key ") && !token(e.Key) {
-		return ErrInvalid
-	}
-	if strings.Contains(a, " value ") && len(e.Value) == 0 {
-		return ErrInvalid
-	}
-	return nil
 }

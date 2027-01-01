@@ -3,9 +3,11 @@
 package persist
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/trace"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,7 +108,9 @@ func (s *segment) open() error {
 // a retry appends after a clean end rather than after half a record.
 func (s *segment) append(data []byte, last uint64) error {
 	start := s.size
+	region := trace.StartRegion(context.Background(), "journal.append")
 	written, err := s.file.WriteAt(data, start)
+	region.End()
 	if err != nil {
 		return s.undo(start, err)
 	}
@@ -118,7 +122,10 @@ func (s *segment) append(data []byte, last uint64) error {
 // sync makes everything appended so far durable, undoing the unsynced tail on a failure so that
 // what the file holds is exactly what was vouched for.
 func (s *segment) sync(durableSize int64) error {
-	if err := s.file.Sync(); err != nil {
+	region := trace.StartRegion(context.Background(), "journal.sync")
+	err := s.file.Sync()
+	region.End()
+	if err != nil {
 		return s.undo(durableSize, err)
 	}
 	return nil

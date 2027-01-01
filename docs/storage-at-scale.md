@@ -125,6 +125,38 @@ Use the 7,087/70,870/708,700-record reference graph, both layouts, fixed seed an
 
 The resident command trial measures only the first increment. For structured 708,700, it completed 200 saves at 8.81 ms median / 18.75 ms p95 and ~828 journal bytes/save, versus 12,170 / 23,566 ms on the legacy partial run (117 saves). Open still took 4.28 s with 3,579 MiB RSS. These single-host trials on synthetic data are not fleet, sealed, historical-read or off-machine durability tests.
 
+### Diagnosing a resident write
+
+Run from the module root with `TMPDIR` set to a private directory on the filesystem under test.
+Both benchmarks use 1 or 64 books per command, with four edits per book: create, two indexed fields and one raw slot.
+The parser benchmark validates and fingerprints input without a store. The embedded benchmark times serial writes
+(command ID formatting, `Apply` and local sync), then reopens the store off the clock to check sequence and row counts in both indexes.
+
+```sh
+(
+  set -eu
+  trace_dir=$(mktemp -d "${TMPDIR:?}/lj-trace.XXXXXXXX")
+  trap 'rm -rf -- "$trace_dir"' EXIT
+  go test -run '^$' -bench '^BenchmarkParseCommand$' -benchmem -benchtime=20x -count=1 ./internal/store
+  go test -run '^$' -bench '^BenchmarkIndexedRecordsLocalSync$' -benchmem -benchtime=20x -count=1 ./embedded
+  go test -run '^$' -bench '^BenchmarkIndexedRecordsLocalSync$' -benchtime=20x -count=1 -trace "$trace_dir/write.out" -o "$trace_dir/embedded.test" ./embedded
+  go tool trace -d=parsed "$trace_dir/write.out" | grep -E 'Region(Begin|End).*Type="(record|journal)\.'
+)
+```
+
+For a timeline, replace the last pipeline with `go tool trace "$trace_dir/write.out"`.
+Use untraced runs for comparisons: tracing adds overhead and includes setup and recovery. Region names contain no IDs, paths or payloads.
+
+- Caller: `record.admit` covers read locks and a fault check; `record.parse` includes fingerprinting.
+  `record.enqueue` times the channel send (possible backpressure), not queue residence.
+  `record.waitReply` times the receive, overlapping queueing, writer work and scheduling.
+  `record.settle` runs only with a permit, not in this benchmark.
+- Writer: `record.lockDraft` and `record.lockPublish` time lock acquisition. Check blocking events before inferring contention.
+  `record.draft` includes `record.encodeFrame`, `record.validateIndex` (validation and trial index updates), `record.stage` and undo.
+- `record.commit` covers journal commit. `journal.append` and `journal.sync` measure segment `WriteAt` and `Sync` only,
+  not creation, close or undo. `record.publish` reapplies changes before `record.reply`; failed commits take `record.reconcile` instead.
+  Work may be shared across a batch. Do not add nested or overlapping durations or treat them as per-command CPU time.
+
 ## 9. Build and migration order
 
 1. **Delivered:** isolated resident command format, raw deltas, receipts, local recovery, no populated-open mutation, ordered resident index/key and bidirectional pages, bounded snapshot cursors and versioned C entry points. Start new test stores only. No implicit conversion to this intermediate format.

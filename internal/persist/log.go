@@ -212,9 +212,12 @@ func (l *Log) write(batch []Record, roll uint64) (bool, error) {
 	return rolled, nil
 }
 
-// chunkEnd is the index past the last record that goes into the current segment: everything up to
-// the roll point.
+// chunkEnd splits a batch just before the roll point. Once there, the rest of the batch
+// belongs to the new segment.
 func chunkEnd(batch []Record, start int, roll uint64) int {
+	if roll == 0 || rolls(batch[start].Seq, roll) {
+		return len(batch)
+	}
 	end := start + 1
 	for end < len(batch) && !rolls(batch[end].Seq, roll) {
 		end++

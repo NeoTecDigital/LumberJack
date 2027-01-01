@@ -261,6 +261,45 @@ func TestAStateFileAheadOfTheLogsStartRefuses(t *testing.T) {
 	}
 }
 
+func TestRollSplitsAFlushOnlyOnce(t *testing.T) {
+	statePath := statePathIn(t)
+	log, _, err := Open(statePath, testConfig(types.HotSyncCommit), NoHook{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	log.Stage([]byte("a"))
+	cut := log.Stage([]byte("b"))
+	log.RollAfter(cut)
+	log.Stage([]byte("c"))
+	log.Stage([]byte("d"))
+	if err := log.Commit(log.Stage([]byte("e"))); err != nil {
+		t.Fatal(err)
+	}
+	if got := log.Segments(); len(got) != 2 || got[1] != segmentPath(statePath, cut+1) {
+		t.Errorf("roll within batch: got %d segments, want 2: %v", len(got), got)
+	}
+
+	log.RollAfter(log.LastStaged())
+	log.Stage([]byte("f"))
+	if err := log.Commit(log.Stage([]byte("g"))); err != nil {
+		t.Fatal(err)
+	}
+	if got := log.Segments(); len(got) != 3 || got[2] != segmentPath(statePath, 6) {
+		t.Errorf("roll before batch: got %d segments, want 3: %v", len(got), got)
+	}
+	if records, err := Inspect(statePath); err != nil || bodies(records) != "1:a 2:b 3:c 4:d 5:e 6:f 7:g" {
+		t.Fatalf("before trim: %q %v", bodies(records), err)
+	}
+	if err := log.Trim(cut); err != nil || len(log.Segments()) != 2 {
+		t.Fatalf("trim %d: %v %v", cut, err, log.Segments())
+	}
+	log.Abandon()
+	if records, next := recovered(t, statePath, cut); bodies(records) != "3:c 4:d 5:e 6:f 7:g" || next != 8 {
+		t.Fatalf("after trim: %q next %d", bodies(records), next)
+	}
+}
+
 func TestRollAndTrimDeleteOnlyCoveredSegments(t *testing.T) {
 	statePath := statePathIn(t)
 	log, _, err := Open(statePath, testConfig(types.HotSyncCommit), NoHook{}, 0)

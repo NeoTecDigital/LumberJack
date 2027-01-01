@@ -107,6 +107,13 @@ func TestExplicitAppendBaseAndExactRawSlot(t *testing.T) {
 	if string(s.s.nodes[Root].Slots["opaque"]) != `{"n" : 9007199254740993,"s":"<"}` {
 		t.Fatal("raw slot changed on replay")
 	}
+	if replay := must(t, s, one); replay.Sequence != 1 {
+		t.Fatal("slot replay did not return original receipt", replay)
+	}
+	compact := strings.Replace(one, `"n" : `, `"n":`, 1)
+	if _, e := s.Apply("operator", []byte(compact), nil); !errors.Is(e, ErrConflict) {
+		t.Fatal("changed slot bytes reused original receipt", e)
+	}
 	paths := s.log.Segments()
 	raw, e := os.ReadFile(paths[0])
 	if e != nil || !bytes.Contains(raw, []byte(`"entry_prefix":0`)) {
@@ -141,6 +148,35 @@ func TestBadCreateIDAndBodyIssuerRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCommandEditPresence(t *testing.T) {
+	for _, edit := range []string{
+		`{"OP":"create","kind":"item"}`,
+		`{"op":"create","Kind":"item"}`,
+		`{"op":"create","kind":"item","key":""}`,
+		`{"op":"create","kind":"item","principal":null}`,
+		`{"op":"link","parent":"root","child":"item","id":null}`,
+		`{"op":"unset_field","id":"root","key":"k","value":null}`,
+		`{"op":"slot","id":"root","key":"k"}`,
+		`{"op":"append","id":"root","Value":1}`,
+		`{"op":"delete","id":"root","value":{}}`,
+		`{"op":"grant_read","principal":"p","kind":"item","key":null}`,
+		`{"op":"other","id":"root"}`,
+	} {
+		raw := []byte(`{"command_id":"bad","edits":[` + edit + `]}`)
+		if _, _, err := parseCommand(raw, nil); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("%s: %v", edit, err)
+		}
+	}
+	const raw = `{"command_id":"ok","edits":[
+		{"op":"field","id":"root","key":"k","value":null},
+		{"op":"slot","id":"root","key":"raw","value":{"n" : 1e1000}}]}`
+	c, _, err := parseCommand([]byte(raw), nil)
+	if err != nil || string(c.Edits[0].Value) != "null" || string(c.Edits[1].Value) != `{"n" : 1e1000}` {
+		t.Fatalf("values changed: %+v, %v", c, err)
+	}
+}
+
 func TestPageContinuationPinsSequence(t *testing.T) {
 	s, _ := openTest(t)
 	defer s.Close()
@@ -170,4 +206,37 @@ func TestIdenticalCreatesWithDifferentCommandIDs(t *testing.T) {
 	if b.Sequence != a.Sequence+1 || a.Created[0] == b.Created[0] {
 		t.Fatalf("%v %v", a, b)
 	}
+}
+
+// Each operation parses, validates and digests one complete command.
+func BenchmarkParseCommand(b *testing.B) {
+	b.Run("records=1", func(b *testing.B) { benchmarkParseCommand(b, 1) })
+	b.Run("records=64", func(b *testing.B) { benchmarkParseCommand(b, 64) })
+}
+
+func benchmarkParseCommand(b *testing.B, records int) {
+	c := Command{ID: "delivery-1"}
+	for i := range records {
+		id := fmt.Sprintf("$%d", len(c.Edits))
+		c.Edits = append(c.Edits,
+			Edit{Op: "create", Kind: "book"},
+			Edit{Op: "field", ID: id, Key: "genre", Value: json.RawMessage(`"science"`)},
+			Edit{Op: "field", ID: id, Key: "volume", Value: json.RawMessage(fmt.Sprint(i + 1))},
+			Edit{Op: "slot", ID: id, Key: "details", Value: json.RawMessage(`{"pages":192}`)},
+		)
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		b.Fatal(err)
+	}
+	key := make([]byte, 32)
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := parseCommand(raw, key); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(0, "ns/op")
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N), "ns/command")
 }
