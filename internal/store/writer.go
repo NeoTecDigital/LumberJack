@@ -21,6 +21,7 @@ type request struct {
 	issuer, digest string
 	c              Command
 	result         chan reply
+	tracePickup    func()
 }
 type candidate struct {
 	q      *request
@@ -65,7 +66,13 @@ func (s *Store) submit(issuer string, raw []byte) reply {
 	if err != nil {
 		return reply{err: err}
 	}
-	q := &request{issuer, digest, c, make(chan reply, 1)}
+	q := &request{issuer: issuer, digest: digest, c: c, result: make(chan reply, 1)}
+	if trace.IsEnabled() {
+		taskCtx, task := trace.NewTask(ctx, "record.request")
+		defer task.End()
+		q.tracePickup = func() { trace.Log(taskCtx, "record.pickup", "") }
+		ctx = taskCtx
+	}
 	// Sending can block on a full queue; waiting for the reply also includes writer work.
 	enqueue := trace.StartRegion(ctx, "record.enqueue")
 	s.queue <- q
@@ -75,9 +82,22 @@ func (s *Store) submit(issuer string, raw []byte) reply {
 	wait.End()
 	return answer
 }
+
+// Match the pickup marker P to record.enqueue [S,E] by trace task. Channel
+// admission happens somewhere in [S,E], so the time from admission to P is
+// bounded by max(0, P-E) and P-S. The receive itself precedes this marker;
+// the writer may even get here before the sender resumes. Never update the
+// request after sending or wait for the sender to publish an end timestamp.
+func (q *request) pickedUp() {
+	if mark := q.tracePickup; mark != nil {
+		mark()
+	}
+}
+
 func (s *Store) writer() {
 	defer close(s.done)
 	for first := range s.queue {
+		first.pickedUp()
 		batch := []*request{first}
 	drain:
 		for len(batch) < 32 {
@@ -86,6 +106,7 @@ func (s *Store) writer() {
 				if !ok {
 					break drain
 				}
+				q.pickedUp()
 				batch = append(batch, q)
 			default:
 				break drain

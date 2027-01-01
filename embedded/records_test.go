@@ -3,13 +3,16 @@ package embedded
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -100,6 +103,93 @@ func BenchmarkIndexedRecordsLocalSync(b *testing.B) {
 }
 
 func benchmarkIndexedRecords(b *testing.B, records int) {
+	h, finish := openBookBenchmark(b)
+	prefix := bookCommandPrefix(records)
+	var seq int64
+	for b.Loop() {
+		seq++
+		raw := strconv.AppendInt(prefix, seq, 10)
+		if _, err := h.Apply(append(raw, '"', '}')); err != nil {
+			b.Fatal(err)
+		}
+	}
+	finish(records * b.N)
+}
+
+// Closed-loop, not scheduled arrivals: one outstanding Apply per writer on a shared store.
+// Use a fixed command count (e.g. -benchtime=128x); keep one result per command for exact ranks.
+func BenchmarkRecordConcurrentLocalSync(b *testing.B) {
+	for _, writers := range []int{1, 8, 16, 32, 64} {
+		b.Run(fmt.Sprintf("writers=%d", writers), func(b *testing.B) {
+			benchmarkBookWriters(b, writers)
+		})
+	}
+}
+
+type bookReply struct {
+	raw     []byte
+	err     error
+	latency time.Duration
+}
+
+func benchmarkBookWriters(b *testing.B, writers int) {
+	h, finish := openBookBenchmark(b)
+	replies := make([]bookReply, b.N)
+	start := make(chan struct{})
+	var ready, done sync.WaitGroup
+	ready.Add(writers)
+	for writer := range writers {
+		done.Go(func() {
+			prefix := bookCommandPrefix(1)
+			ready.Done()
+			<-start
+			// Disjoint IDs and result slots; surplus writers are idle during calibration.
+			for i := writer; i < len(replies); i += writers {
+				raw := strconv.AppendInt(prefix, int64(i+1), 10)
+				cmd := append(raw, '"', '}')
+				r := &replies[i]
+				before := time.Now()
+				r.raw, r.err = h.Apply(cmd)
+				r.latency = time.Since(before)
+			}
+		})
+	}
+	ready.Wait()
+	b.ResetTimer()
+	close(start)
+	done.Wait()
+	b.StopTimer()
+
+	checkBookReplies(b, replies)
+	finish(b.N)
+}
+
+func checkBookReplies(b *testing.B, replies []bookReply) {
+	seen := make([]bool, len(replies)+1)
+	for i, reply := range replies {
+		if reply.err != nil {
+			b.Fatalf("command %d: %v", i+1, reply.err)
+		}
+		var r store.Receipt
+		if err := json.Unmarshal(reply.raw, &r); err != nil {
+			b.Fatalf("command %d: %v", i+1, err)
+		}
+		if r.ID != "delivery-"+strconv.Itoa(i+1) || len(r.Created) != 1 || r.Created[0] == "" ||
+			r.Sequence == 0 || r.Sequence > uint64(len(replies)) || seen[r.Sequence] {
+			b.Fatalf("command %d: invalid or duplicate receipt %+v", i+1, r)
+		}
+		seen[r.Sequence] = true
+	}
+
+	slices.SortFunc(replies, func(x, y bookReply) int { return cmp.Compare(x.latency, y.latency) })
+	for _, p := range []int64{50, 95, 99} {
+		rank := (p*int64(len(replies)) + 99) / 100
+		b.ReportMetric(float64(replies[rank-1].latency), fmt.Sprintf("p%d-ns", p))
+	}
+	b.ReportMetric(float64(replies[len(replies)-1].latency), "max-ns")
+}
+
+func openBookBenchmark(b *testing.B) (*RecordHandle, func(int)) {
 	dir := b.TempDir()
 	defs := []RecordIndex{
 		{Name: "genre", Kind: "book", Field: "genre", Type: "string"},
@@ -112,29 +202,25 @@ func benchmarkIndexedRecords(b *testing.B, records int) {
 		}
 		return h
 	}
-	prefix := bookCommandPrefix(records)
 	h := open()
-	var seq int64
+	b.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			b.Error(err)
+		}
+	})
 	b.ReportAllocs()
-	for b.Loop() {
-		seq++
-		raw := strconv.AppendInt(prefix, seq, 10)
-		if _, err := h.Apply(append(raw, '"', '}')); err != nil {
-			h.Close()
+	return h, func(records int) {
+		b.ReportMetric(0, "ns/op")
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N), "ns/command")
+		b.ReportMetric(float64(records)/b.Elapsed().Seconds(), "records/s")
+
+		if err := h.Close(); err != nil {
 			b.Fatal(err)
 		}
-	}
-	b.ReportMetric(0, "ns/op")
-	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N), "ns/command")
-	b.ReportMetric(float64(records*b.N)/b.Elapsed().Seconds(), "records/s")
-
-	if err := h.Close(); err != nil {
-		b.Fatal(err)
-	}
-	h = open()
-	defer h.Close()
-	for _, def := range defs {
-		checkBookIndex(b, h, def.Name, records*b.N)
+		h = open()
+		for _, def := range defs {
+			checkBookIndex(b, h, def.Name, records)
+		}
 	}
 }
 

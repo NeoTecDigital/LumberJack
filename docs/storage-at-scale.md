@@ -157,6 +157,56 @@ Use untraced runs for comparisons: tracing adds overhead and includes setup and 
   not creation, close or undo. `record.publish` reapplies changes before `record.reply`; failed commits take `record.reconcile` instead.
   Work may be shared across a batch. Do not add nested or overlapping durations or treat them as per-command CPU time.
 
+### Measuring independent writers on one store
+
+Run with a private, absolute `TMPDIR` as above. At each width (1, 8, 16, 32 or 64), callers share one indexed handle.
+Each sends a one-book command with a distinct ID and waits for `Apply` before sending the next (closed loop).
+`128x` means 128 commands **total per width**, not per caller. Use `1024x` at 32 and 64 for a longer comparison.
+
+```sh
+(
+  set -eu
+  export GOMAXPROCS=3
+  trace_dir=$(mktemp -d "${TMPDIR:?}/lj-trace.XXXXXXXX")
+  trap 'rm -rf -- "$trace_dir"' EXIT
+  go test -run '^$' -bench '^BenchmarkRecordConcurrentLocalSync$' -benchtime=128x -count=1 ./embedded
+  go test -run '^$' -bench '^BenchmarkRecordConcurrentLocalSync$/^writers=(32|64)$' -benchtime=1024x -count=1 ./embedded
+  go test -run '^$' -bench '^BenchmarkRecordConcurrentLocalSync$/^writers=32$' -benchtime=128x -count=1 \
+    -trace "$trace_dir/write.out" -o "$trace_dir/embedded.test" ./embedded
+  go tool trace -d=parsed "$trace_dir/write.out" | grep -E '(Type|Category)="(record\.(request|enqueue|pickup|waitReply|stage|commit)|journal\.sync)'
+  go test -v -count=1 -run '^Test(ProcessExitAfter(AppendBeforeSync|AcknowledgedWrites)|GroupSettlesPermitsByRecoveredPrefix)$' ./internal/store
+  go test -v -count=1 -run '^Test(ATornTailIsCutAtEveryByteOffset|RollCollisionRetriesOnlyTheUnwrittenSuffix|SegmentDirSyncFailureLeavesACommitRetryable)$' ./internal/persist
+)
+```
+
+`p50-ns`, `p95-ns`, `p99-ns` (nearest rank) and `max-ns` measure individual `Apply` calls. `ns/command` is elapsed
+wall time divided by completions, including ID formatting and overlap; it is inverse throughput, **not latency**.
+After timing N commands, the benchmark checks command IDs, one created ID per receipt and unique sequences covering 1 through N.
+A clean reopen checks the sequence and row counts in both indexes, not every value or crash recovery.
+
+**Reading the trace.** Trace one exact width at a time. Group `record.pickup` events by writer goroutine (`G`);
+keep the one with 128 pickups here, excluding the single-command calibration run. Join `record.enqueue` `[S,E]`,
+`record.pickup` P and `record.waitReply` by `record.request` task ID. For channel admission at A,
+`max(0, P-E) ≤ P-A ≤ P-S`. The writer marks pickup after receiving the request but may do so before the sender resumes
+(`P < E`); these bounds describe admission to marker, not exact queue residence.
+
+On that writer, match each `journal.sync.attempt` with `journal.sync.success` or `journal.sync.error`.
+Each message gives the staged record count for one commit-mode segment data sync. Count attempt events, but sum only
+success messages for records synced. A roll can split a commit; an append can fail before sync. Creation, close and
+directory syncs are excluded. In one traced `128x` run at 32 writers, eight commits had eight successful syncs
+(four with one record and four with 31). That short run includes startup and drain, not steady-state grouping.
+
+**Untraced comparison.** Four order-balanced `1024x` runs per variant and width on a shared Linux host gave these median records/s
+(32 / 64 writers): full sync 985.7 / 1,606.5; `fdatasync` on append 880.8 / 1,461.5; full sync with 64 MiB keep-size preallocation
+768.5 / 1,593; both changes 744.85 / 1,385.5. A 38-byte segment occupied 4 KiB after close without preallocation, 64 MiB with it.
+None beat the baseline median at either width. We retained full sync without preallocation. These trials do not qualify the store.
+
+**Local fault checks.** Separate `Store` tests cover a torn final frame, group settlement by recovered prefix and
+process exit after three acknowledgements without `Close`; reopening and retrying returns the original receipts.
+Once a segment-name collision clears, only the unwritten suffix needs retrying. On directory-sync failure during creation,
+the journal checks file identity before attempting unlink and another directory sync. Cleanup can also fail. The permission test
+blocks directory open, not the sync syscall, and skips if permissions are bypassed. These tests do not simulate power loss or replication.
+
 ## 9. Build and migration order
 
 1. **Delivered:** isolated resident command format, raw deltas, receipts, local recovery, no populated-open mutation, ordered resident index/key and bidirectional pages, bounded snapshot cursors and versioned C entry points. Start new test stores only. No implicit conversion to this intermediate format.

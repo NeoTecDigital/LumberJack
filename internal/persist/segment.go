@@ -4,6 +4,7 @@ package persist
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -69,21 +70,38 @@ func createSegment(statePath string, first uint64) (*segment, error) {
 	if err != nil {
 		return nil, err
 	}
+	rollback := func(cause error) (*segment, error) {
+		return nil, errors.Join(cause, removeCreated(file), file.Close())
+	}
 	if _, err := file.WriteString(SegmentMagic); err != nil {
-		_ = file.Close()
-		_ = os.Remove(path)
-		return nil, err
+		return rollback(err)
 	}
 	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		_ = os.Remove(path)
-		return nil, err
+		return rollback(err)
 	}
 	if err := syncDir(filepath.Dir(path)); err != nil {
-		_ = file.Close()
-		return nil, err
+		return rollback(err)
 	}
 	return &segment{path: path, first: first, last: first - 1, size: int64(len(SegmentMagic)), file: file}, nil
+}
+
+// removeCreated unlinks only the entry we just created, while its descriptor is still open.
+func removeCreated(file *os.File) error {
+	created, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	entry, err := os.Lstat(file.Name())
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(created, entry) {
+		return fmt.Errorf("refusing to remove replaced segment %s", file.Name())
+	}
+	if err := os.Remove(file.Name()); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(file.Name()))
 }
 
 // open reopens an existing segment for appending.

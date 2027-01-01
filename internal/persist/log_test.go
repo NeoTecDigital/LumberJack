@@ -300,6 +300,46 @@ func TestRollSplitsAFlushOnlyOnce(t *testing.T) {
 	}
 }
 
+func TestRollCollisionRetriesOnlyTheUnwrittenSuffix(t *testing.T) {
+	path := statePathIn(t)
+	log, _, err := Open(path, testConfig(types.HotSyncCommit), NoHook{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Abandon()
+	log.Stage([]byte("a"))
+	cut := log.Stage([]byte("b"))
+	log.RollAfter(cut)
+	log.Stage([]byte("c"))
+	last := log.Stage([]byte("d"))
+	collision := segmentPath(path, cut+1)
+	if err := os.WriteFile(collision, []byte("occupied"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Commit(last); !errors.Is(err, os.ErrExist) || !log.Behind() {
+		t.Fatalf("roll collision: %v, behind=%v", err, log.Behind())
+	}
+	if err := log.Commit(cut); err != nil {
+		t.Fatalf("prefix not committed: %v", err)
+	}
+	if data, err := os.ReadFile(collision); err != nil || string(data) != "occupied" {
+		t.Fatalf("collision changed: %q %v", data, err)
+	}
+	if err := os.Remove(collision); err != nil {
+		t.Fatal(err)
+	}
+	if records, err := Inspect(path); err != nil || bodies(records) != "1:a 2:b" {
+		t.Fatalf("prefix on disk: %q %v", bodies(records), err)
+	}
+	if err := log.Commit(log.Stage([]byte("e"))); err != nil || log.Behind() {
+		t.Fatalf("retry: %v, behind=%v", err, log.Behind())
+	}
+	log.Abandon()
+	if records, next := recovered(t, path, 0); bodies(records) != "1:a 2:b 3:c 4:d 5:e" || next != 6 {
+		t.Fatalf("after retry: %q next %d", bodies(records), next)
+	}
+}
+
 func TestRollAndTrimDeleteOnlyCoveredSegments(t *testing.T) {
 	statePath := statePathIn(t)
 	log, _, err := Open(statePath, testConfig(types.HotSyncCommit), NoHook{}, 0)

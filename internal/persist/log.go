@@ -3,9 +3,12 @@
 package persist
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/trace"
+	"strconv"
 	"sync"
 	"time"
 
@@ -264,7 +267,7 @@ func (l *Log) appendChunk(chunk []Record, roll uint64) error {
 	if l.config.HotSync != types.HotSyncCommit {
 		return nil
 	}
-	if err := l.current.sync(durableSize); err != nil {
+	if err := l.syncChunk(durableSize, len(chunk)); err != nil {
 		// The chunk was cut back out of the file, so neither mark may stand past it.
 		l.current.last = first - 1
 		l.advance(first-1, true)
@@ -272,6 +275,23 @@ func (l *Log) appendChunk(chunk []Record, roll uint64) error {
 	}
 	l.advance(last, true)
 	return nil
+}
+
+// syncChunk counts staged records at each commit-mode segment data sync,
+// not requests, whole batches (a roll can split one), or other file syncs.
+func (l *Log) syncChunk(durableSize int64, records int) error {
+	if !trace.IsEnabled() {
+		return l.current.sync(durableSize)
+	}
+	ctx, count := context.Background(), strconv.Itoa(records)
+	trace.Log(ctx, "journal.sync.attempt", count)
+	err := l.current.sync(durableSize)
+	if err != nil {
+		trace.Log(ctx, "journal.sync.error", count)
+	} else {
+		trace.Log(ctx, "journal.sync.success", count)
+	}
+	return err
 }
 
 // advance records what reached the file and, when synced says so, the disk. Called from the

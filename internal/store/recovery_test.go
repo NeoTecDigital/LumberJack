@@ -4,10 +4,12 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -62,6 +64,57 @@ func TestProcessExitAfterAppendBeforeSync(t *testing.T) {
 	again := must(t, s, create)
 	if again.Created[0] != r.Created[0] || s.s.sequence != 1 || len(s.s.receipts) != 1 {
 		t.Fatal("recovery did not retain exactly the complete prefix")
+	}
+}
+
+func TestProcessExitAfterAcknowledgedWrites(t *testing.T) {
+	const exitAfterAck = 77
+	submit := func(s *Store) []Receipt {
+		return []Receipt{
+			must(t, s, create),
+			must(t, s, `{"command_id":"two","edits":[{"op":"append","id":"root","value":2}],"expected":{"root":{"revision":0}}}`),
+			must(t, s, `{"command_id":"three","edits":[{"op":"append","id":"root","value":3}],"expected":{"root":{"revision":1}}}`),
+		}
+	}
+	if args := flag.Args(); len(args) == 2 && args[0] == "exit-after-ack" {
+		s, err := Open(args[1], "operator")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(submit(s)); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(exitAfterAck) // No Close; process exit, not power loss.
+	}
+	path := filepath.Join(t.TempDir(), "live.dat")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=30s", "--", "exit-after-ack", path)
+	out, err := cmd.Output()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != exitAfterAck {
+		t.Fatalf("child: %s: %v", out, err)
+	}
+	var receipts []Receipt
+	if err := json.Unmarshal(out, &receipts); err != nil || len(receipts) != 3 {
+		t.Fatalf("child receipts: %s: %v", out, err)
+	}
+	s, err := Open(path, "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	children := s.s.nodes[Root].Children
+	if s.s.sequence != 3 || len(s.s.receipts) != 3 || len(children) != 1 ||
+		len(receipts[0].Created) != 1 || !children[receipts[0].Created[0]] {
+		t.Fatalf("before retry: sequence %d receipts %d children %v", s.s.sequence, len(s.s.receipts), children)
+	}
+	for i, got := range submit(s) {
+		if got.Sequence != uint64(i+1) || !reflect.DeepEqual(got, receipts[i]) {
+			t.Fatalf("retry: %+v, want %+v", got, receipts[i])
+		}
+	}
+	page, err := s.Page("operator", PageRequest{By: "id", ID: Root})
+	if err != nil || s.s.sequence != 3 || !strings.Contains(string(page), `"entries":[2,3]`) {
+		t.Fatalf("after retry: %s %v", page, err)
 	}
 }
 
