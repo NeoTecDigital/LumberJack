@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -159,4 +160,71 @@ func TestBoundedCursorWalkWithTiesAndRotations(t *testing.T) {
 	}
 	q.Limit = 50
 	wantIDs(t, indexRead(t, s, "operator", q), want[25:]...)
+}
+
+func TestIndexedReadersAcrossHeldSync(t *testing.T) {
+	s, e := OpenIndexed(filepath.Join(t.TempDir(), "s"), "operator", []Index{{"score", "row", "rank", "int64"}}, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	r := must(t, s, `{"command_id":"seed","expected":{"root":{"revision":0}},"edits":[
+		{"op":"create","kind":"row"},{"op":"field","id":"$0","key":"rank","value":1},
+		{"op":"create","kind":"row"},{"op":"field","id":"$2","key":"rank","value":2},
+		{"op":"grant_read","principal":"reader","kind":"row"}]}`)
+	a, b := r.Created[0], r.Created[1]
+	edit := fmt.Sprintf(`{"command_id":"change","expected":{"root":{"revision":1},%[1]q:{"revision":1},%[2]q:{"revision":1,"topology":0}},"edits":[
+		{"op":"field","id":%[1]q,"key":"rank","value":3},{"op":"delete","id":%[2]q},
+		{"op":"revoke_read","principal":"reader","kind":"row"},{"op":"grant_read","principal":"reader","kind":"row"}]}`, a, b)
+	stop, syncing, resume := pause(t)
+	defer resume()
+	s.log = heldCommit{journal: s.log, stop: stop}
+	done := make(chan error, 1)
+	go func() { _, err := s.Apply("operator", []byte(edit), nil); done <- err }()
+	await(t, syncing)
+	q := IndexPage{By: "key", Index: "score", Limit: 1}
+	owner, reader := indexRead(t, s, "operator", q), indexRead(t, s, "reader", q)
+	wantIDs(t, owner, a)
+	wantIDs(t, reader, a)
+	if owner.Sequence != 1 || reader.Sequence != 1 || owner.Cursor == "" || reader.Cursor == "" || len(done) != 0 {
+		t.Fatal("uncommitted update", owner, reader)
+	}
+	wantIDs(t, indexRead(t, s, "reader", IndexPage{Cursor: reader.Cursor}), b)
+	q.Limit = 0
+	var reads sync.WaitGroup
+	for range 4 {
+		reads.Go(func() { readCommittedRanks(t, s, q, a, b) })
+	}
+	resume()
+	reads.Wait()
+	if e := await(t, done); e != nil {
+		t.Fatal(e)
+	}
+	pinned := indexRead(t, s, "operator", IndexPage{Cursor: owner.Cursor})
+	wantIDs(t, pinned, b)
+	now := indexRead(t, s, "reader", q)
+	wantIDs(t, now, a)
+	if pinned.Sequence != 1 || pinned.Items[0].Revision != 1 || now.Sequence != 2 || now.Items[0].Revision != 2 {
+		t.Fatal(pinned, now)
+	}
+	if _, e = s.IndexedPage("reader", IndexPage{Cursor: reader.Cursor}); !errors.Is(e, ErrDenied) {
+		t.Fatal("regrant revived stale cursor", e)
+	}
+	if _, e = s.Page("operator", PageRequest{By: "id", ID: b}); !errors.Is(e, ErrAbsent) {
+		t.Fatal("deleted row visible", e)
+	}
+}
+
+func readCommittedRanks(t *testing.T, s *Store, q IndexPage, a, b string) {
+	old := []item{{a, "row", 1, 0}, {b, "row", 1, 0}}
+	next := []item{{a, "row", 2, 0}}
+	for range 16 {
+		raw, err := s.IndexedPage("operator", q)
+		var page indexResult
+		if err != nil || json.Unmarshal(raw, &page) != nil ||
+			!(page.Sequence == 1 && slices.Equal(page.Items, old) || page.Sequence == 2 && slices.Equal(page.Items, next)) {
+			t.Errorf("mixed versions: %s %v", raw, err)
+			return
+		}
+	}
 }

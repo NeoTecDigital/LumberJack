@@ -154,12 +154,21 @@ func TestGroupSettlesPermitsByRecoveredPrefix(t *testing.T) {
 	s, _ := openTest(t)
 	defer s.Close()
 	entered, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
 	s.log = &partialFailure{journal: s.log, started: entered, release: release}
-	// Enqueue the two companions explicitly while the first sync is held, then
-	// settle through the same apply completion used by callers.
+	// A replay adds no frame. Hold its pickup, not just the previous sync:
+	// the writer may be able to take more work while syncing.
 	first := make(chan error, 1)
 	go func() { _, e := s.Apply("operator", []byte(create), nil); first <- e }()
-	<-entered
+	await(t, entered)
+	replay := requestFor(t, s, create)
+	stop, picked, drain := pause(t)
+	defer drain()
+	replay.tracePickup = stop
+	s.queue <- replay
+	resume()
+	await(t, picked)
 	var wg sync.WaitGroup
 	p := settled{make(chan extension.Outcome, 2)}
 	for _, k := range []string{"two", "three"} {
@@ -173,16 +182,19 @@ func TestGroupSettlesPermitsByRecoveredPrefix(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for len(s.queue) != 2 {
 		if time.Now().After(deadline) {
-			close(release)
+			drain()
 			wg.Wait()
 			t.Fatal("companions did not queue")
 		}
 		runtime.Gosched()
 	}
-	close(release)
+	drain()
 	wg.Wait()
 	if e := <-first; e != nil {
 		t.Fatal(e)
+	}
+	if got := await(t, replay.result); got.err != nil || got.r.Sequence != 1 || !reflect.DeepEqual(got.r, must(t, s, create)) {
+		t.Fatal("replay changed", got)
 	}
 	a, b := <-p.out, <-p.out
 	states := map[extension.OutcomeState]int{}
@@ -229,5 +241,88 @@ func TestRejectGapMissingBaseOrMissingPrefix(t *testing.T) {
 				t.Fatal("bad frame accepted")
 			}
 		})
+	}
+}
+
+func await[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatal("writer did not progress")
+		var zero T
+		return zero
+	}
+}
+
+func pause(t *testing.T) (func(), <-chan struct{}, func()) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	stop := sync.OnceFunc(func() {
+		close(entered)
+		select {
+		case <-release:
+		case <-time.After(15 * time.Second):
+			t.Error("writer gate timed out")
+		}
+	})
+	return stop, entered, sync.OnceFunc(func() { close(release) })
+}
+
+type heldCommit struct {
+	journal
+	stop    func()
+	collide string
+}
+
+func (j heldCommit) Commit(seq uint64) error {
+	j.stop()
+	if j.collide == "" {
+		return j.journal.Commit(seq)
+	}
+	// Force a real O_EXCL failure, then leave the directory clean for replay.
+	segment := j.collide + ".log.00000000000000000001"
+	if err := os.Mkdir(segment, 0700); err != nil {
+		return fmt.Errorf("occupying segment path: %v", err)
+	}
+	return errors.Join(j.journal.Commit(seq), os.Remove(segment))
+}
+
+func TestDrainAfterLostPredecessor(t *testing.T) {
+	s, path := openTest(t)
+	defer s.Close()
+	stop, syncing, resume := pause(t)
+	defer resume()
+	s.log = heldCommit{s.log, stop, path}
+	p := &outcomeProbe{wants: true}
+	first := make(chan error, 1)
+	go func() { _, e := s.Apply("operator", []byte(appendRoot("lost", 0, 1)), p); first <- e }()
+	await(t, syncing)
+	// Exactly the opposite commands are valid if the first append disappears.
+	dependent := requestFor(t, s, appendRoot("dependent", 1, 2))
+	retry := appendRoot("replacement", 0, 3)
+	replacement := requestFor(t, s, retry)
+	queueTogether(s, dependent, replacement)
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	resume()
+	if e := await(t, first); !errors.Is(e, os.ErrExist) || len(p.seen) != 1 || p.seen[0].State != extension.WriteRefused || !p.seen[0].Unchanged {
+		t.Fatal(e, p.seen)
+	}
+	if got := await(t, dependent.result); !errors.Is(got.err, ErrConflict) || got.outcome != extension.WriteRefused {
+		t.Fatal("used lost revision", got)
+	}
+	ok := await(t, replacement.result)
+	if e := await(t, closed); e != nil || ok.err != nil || ok.r.Sequence != 1 || ok.outcome != extension.WriteDurable {
+		t.Fatal("drain", e, ok)
+	}
+	reopened, e := Open(path, "operator")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer reopened.Close()
+	raw, e := reopened.Page("operator", PageRequest{By: "id", ID: Root})
+	if e != nil || !strings.Contains(string(raw), `"entries":[3]`) || !reflect.DeepEqual(must(t, reopened, retry), ok.r) {
+		t.Fatalf("recovered replacement: %s %v", raw, e)
 	}
 }

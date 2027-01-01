@@ -207,6 +207,49 @@ Once a segment-name collision clears, only the unwritten suffix needs retrying. 
 the journal checks file identity before attempting unlink and another directory sync. Cleanup can also fail. The permission test
 blocks directory open, not the sync syscall, and skips if permissions are bypassed. These tests do not simulate power loss or replication.
 
+### Why the local-sync writer still handles one batch at a time
+
+**We kept the stock writer (A, `7b8ee8df`).** Neither prototype gained enough throughput at 32 or 64 writers,
+and both raised p99 latency at 64. Neither is a runtime option.
+
+- **B** drafted changes in a private overlay of touched keys instead of modifying and undoing resident state.
+- **C** used B’s overlay to prepare one successor batch (up to 32 requests) while the preceding batch synced.
+  Only one commit could be in flight. After a failed commit, C revalidated the queued requests against the
+  recovered state, including apparent refusals and replays, or returned unknown if recovery failed.
+
+We ran 90 untraced trials of `BenchmarkRecordConcurrentLocalSync` on a shared Linux host (`GOMAXPROCS=3`).
+Each width used all six A/B/C orders, one fresh process per trial, with the same one-book workload and local sync.
+All 80,640 timed commands passed the receipt checks above. Both indexes had the expected count and sequence after reopen.
+Throughput is the median of six runs per variant and width. Latency is the median of six per-run `Apply` p99 values,
+not the p99 of pooled calls.
+
+| Writers | Commands/run | A records/s | B records/s | C records/s | A p99 (ms) | B p99 (ms) | C p99 (ms) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 72.405 | 73.445 | 71.505 | 23.416 | 23.008 | 23.321 |
+| 8 | 128 | 285.9 | 297.35 | 308.75 | 44.831 | 52.070 | 48.704 |
+| 16 | 128 | 488.7 | 530.55 | 485.8 | 47.175 | 46.222 | 47.995 |
+| 32 | 2048 | 1172.5 | 1186.5 | 1202 | 45.160 | 47.367 | 46.376 |
+| 64 | 2048 | 2028 | 2025 | 2089 | 48.605 | 57.427 | 65.579 |
+
+At **both 32 and 64 writers**, a candidate needed at least 5% more throughput than A, wins in at least four
+of six matched rounds and no more than a 5% increase in either p95 or p99. No individual call
+exceeded one second. The percentage changes below compare medians.
+
+- **32 writers:** B gained 1.19% and C gained 2.52%. Both won 4/6 rounds and stayed within the latency limits.
+- **64 writers:** B lost 0.15% (3/6 wins) and its p99 rose 18.15%. C gained 3.01% (5/6 wins),
+  but its p95 rose 6.77% and its p99 rose 34.92%.
+
+These short, closed-loop trials do not measure steady demand with scheduled arrivals or edits to a shared DAG.
+In C, an expensive speculative edit could delay acknowledgement of an already synced batch.
+The measurements do not establish the cause of the p99 increases.
+
+**Regression checks retained for the stock writer.** These tests run separately from the benchmark:
+
+- [`TestGroupRollsBackOnlyRefusedCommand`](../internal/store/settlement_test.go) checks rollback, replay and ID conflicts within one batch.
+- [`TestGroupSettlesPermitsByRecoveredPrefix`](../internal/store/recovery_test.go) checks that permit outcomes match the recovered prefix.
+- [`TestDrainAfterLostPredecessor`](../internal/store/recovery_test.go) checks that queued edits use the surviving revision during close.
+- [`TestIndexedReadersAcrossHeldSync`](../internal/store/index_test.go) checks committed views, pinned cursors and revocation across a blocked commit.
+
 ## 9. Build and migration order
 
 1. **Delivered:** isolated resident command format, raw deltas, receipts, local recovery, no populated-open mutation, ordered resident index/key and bidirectional pages, bounded snapshot cursors and versioned C entry points. Start new test stores only. No implicit conversion to this intermediate format.

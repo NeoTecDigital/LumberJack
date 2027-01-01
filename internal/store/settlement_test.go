@@ -3,6 +3,9 @@ package store
 
 import (
 	"errors"
+	"fmt"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/NeoTecDigital/LumberJack/extension"
@@ -51,4 +54,56 @@ func TestRecordPermitFieldsMatchSettlement(t *testing.T) {
 		t.Fatal(e)
 	}
 	assertUnknown()
+}
+
+func appendRoot(id string, revision, value int) string {
+	return fmt.Sprintf(`{"command_id":%q,"expected":{"root":{"revision":%d}},"edits":[{"op":"append","id":"root","value":%d}]}`, id, revision, value)
+}
+
+func requestFor(t *testing.T, s *Store, raw string) *request {
+	t.Helper()
+	c, digest, err := parseCommand([]byte(raw), s.m.ReceiptKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &request{issuer: "operator", c: c, digest: digest, result: make(chan reply, 1)}
+}
+
+// Keep pickup of the first request inside the writer until the entire group
+// is in FIFO order. All validation, journaling and publication run normally.
+func queueTogether(s *Store, group ...*request) {
+	ready := make(chan struct{})
+	group[0].tracePickup = func() { <-ready }
+	for _, q := range group {
+		s.queue <- q
+	}
+	close(ready)
+}
+
+func TestGroupRollsBackOnlyRefusedCommand(t *testing.T) {
+	s, _ := openTest(t)
+	defer s.Close()
+	const add = `{"command_id":"add","expected":{"root":{"revision":0}},"edits":[{"op":"create","kind":"row"},{"op":"append","id":"root","value":1}]}`
+	const fail = `{"command_id":"edit","expected":{"root":{"revision":1}},"edits":[
+		{"op":"append","id":"root","value":99},{"op":"grant_read","principal":"reader","kind":"row"},{"op":"delete","id":"root"}]}`
+	first, refused := requestFor(t, s, add), requestFor(t, s, fail)
+	fixed := requestFor(t, s, appendRoot("edit", 1, 2))
+	replay, conflict := requestFor(t, s, add), requestFor(t, s, appendRoot("add", 2, 3))
+	queueTogether(s, first, refused, fixed, replay, conflict)
+	a, b := await(t, first.result), await(t, fixed.result)
+	if a.err != nil || a.r.Sequence != 1 || len(a.r.Created) != 1 || b.err != nil || b.r.Sequence != 2 {
+		t.Fatal(a, b)
+	}
+	if got := await(t, replay.result); got.err != nil || !reflect.DeepEqual(got.r, a.r) || got.outcome != extension.WriteDurable {
+		t.Fatal("same group replay", got)
+	}
+	for _, q := range []*request{refused, conflict} {
+		if got := await(t, q.result); !errors.Is(got.err, ErrConflict) || got.outcome != extension.WriteRefused {
+			t.Fatal("not refused", got)
+		}
+	}
+	raw, e := s.Page("operator", PageRequest{By: "id", ID: Root})
+	if e != nil || !strings.Contains(string(raw), `"entries":[1,2]`) || !errors.Is(s.MatchOpen("reader", nil, true), ErrDenied) {
+		t.Fatalf("refused command leaked: %s %v", raw, e)
+	}
 }
